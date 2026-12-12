@@ -122,15 +122,20 @@ def test_window_range():
     assert (end.year, end.month, end.day) == (2026, 12, 1)
     assert start_month == date(2026, 11, 1)
 
+    start, end, start_month = cb.window_range(date(2026, 11, 1), 12)
+    assert (start.year, start.month, start.day) == (2025, 12, 1)
+    assert (end.year, end.month, end.day) == (2026, 12, 1)
+    assert start_month == date(2025, 12, 1)
+
 
 def test_state_store_roundtrip(tmp_path):
     store = cb.StateStore(str(tmp_path / "state.db"))
     try:
-        assert store.get("purged_month") is None
-        store.set("purged_month", "2026-11")
-        assert store.get("purged_month") == "2026-11"
-        store.set("purged_month", "2026-12")
-        assert store.get("purged_month") == "2026-12"
+        assert store.get("purged_window") is None
+        store.set("purged_window", "2026-11")
+        assert store.get("purged_window") == "2026-11"
+        store.set("purged_window", "2026-12")
+        assert store.get("purged_window") == "2026-12"
     finally:
         store.close()
 
@@ -268,10 +273,15 @@ class _Author:
 
 class _Ref:
     def __init__(self, author_id=None, *, bot=False, message_id=None,
-                 resolved=True):
+                 resolved=True, ref_type=None, resolved_type=None):
+        self.type = (cb.discord.MessageReferenceType.reply
+                     if ref_type is None else ref_type)
         if resolved and author_id is not None:
             self.resolved = type("R", (), {
-                "author": _Author(author_id, bot)})()
+                "author": _Author(author_id, bot),
+                "type": (cb.discord.MessageType.default
+                         if resolved_type is None else resolved_type),
+            })()
         else:
             self.resolved = None
         self.message_id = message_id
@@ -365,6 +375,7 @@ class _Guild:
                  missing_roles=()):
         self.id, self.owner_id = 42, 999
         self.members = members
+        self.member_count = len(members)
         self.text_channels = channels
         self.voice_channels = list(voice_channels)
         self.stage_channels = list(stage_channels)
@@ -387,6 +398,7 @@ class _Guild:
             raise asyncio.TimeoutError()
         if self._chunk_fails:
             raise cb.discord.HTTPException(_Response(), "chunk boom")
+        return list(self.members)
 
     async def active_threads(self):
         if self._active_threads_fails:
@@ -508,8 +520,12 @@ def _guild(log_channel=None):
     # 旧「距当前不足 7 天」口径会误踢，窗口结束锚点必须豁免。
     after_end = _Member(19, {10}, joined_days_ago=10)
     context_user = _Member(21, {10})
+    # 互动对象必须是当前仍在服务器里的非 bot 成员，否则不计入互动人数。
+    partners = [_Member(PARTNER_A, {20}), _Member(PARTNER_B, {20}),
+                _Member(PARTNER_C, {20})]
     members = [kick, count_keep, interact_keep, newbie, exempt, admin,
                owner, robot, outsider, replier, after_end, context_user]
+    members += partners
     channel = _Channel("general", _member_messages())
     return (_Guild(members, [channel], log_channel=log_channel),
             channel, kick, replier)
@@ -531,8 +547,8 @@ async def _purge_scenario(tmp_path):
         # 29 条普通 + 1 条上下文菜单命令 = 30 条，命令调用也算有效消息
         assert not next(m for m in guild.members if m.id == 21).kicks
         assert all(not m.kicks for m in guild.members if m is not kick)
-        assert store.get("purged_month") == "2026-11"
-        assert store.get("previewed_month") is None
+        assert store.get("purged_window") == "2026-11"
+        assert store.get("previewed_window") is None
         start, end, _ = cb.window_range(date(2026, 11, 1), 2)
         assert channel.history_kwargs["after"] == start
         assert channel.history_kwargs["before"] == end
@@ -553,6 +569,171 @@ def test_purge_monthly_semantics(tmp_path):
         cb.ACTION_INTERVAL = interval
 
 
+async def _ghost_partner_scenario(tmp_path):
+    kick = _Member(10, {10})
+    channel = _Channel("general", [
+        _Message(10, mentions=(201, 202, 203)),
+    ])
+    guild = _Guild([kick], [channel])
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
+        # 提及的用户不在服务器里：消息数 1、互动 0，仍应清理
+        assert kick.kicks
+    finally:
+        store.close()
+
+
+def test_non_member_mentions_do_not_count(tmp_path):
+    interval = cb.ACTION_INTERVAL
+    cb.ACTION_INTERVAL = 0
+    try:
+        asyncio.run(_ghost_partner_scenario(tmp_path))
+    finally:
+        cb.ACTION_INTERVAL = interval
+
+
+async def _departed_partner_scenario(tmp_path):
+    victim = _Member(10, {10})
+    channel = _Channel("general", [
+        _Message(10, mentions=(100, 101, 102)),
+        # 这三个窗口内发过消息、但结算前已退群的人，仍算真实互动对象
+        _Message(100), _Message(101), _Message(102),
+    ])
+    guild = _Guild([victim], [channel])
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
+        assert not victim.kicks
+    finally:
+        store.close()
+
+
+def test_departed_partner_with_in_window_message_counts(tmp_path):
+    interval = cb.ACTION_INTERVAL
+    cb.ACTION_INTERVAL = 0
+    try:
+        asyncio.run(_departed_partner_scenario(tmp_path))
+    finally:
+        cb.ACTION_INTERVAL = interval
+
+
+async def _partial_member_cache_scenario(tmp_path):
+    kick = _Member(10, {10})
+    channel = _Channel("general", [_Message(10)])
+    guild = _Guild([kick], [channel])
+    guild.member_count = 2  # chunk 只返回 1 个成员：残缺缓存
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
+        assert not kick.kicks
+        assert store.get("purged_window") is None
+        assert channel.history_kwargs is None
+    finally:
+        store.close()
+
+
+def test_partial_member_cache_aborts(tmp_path):
+    asyncio.run(_partial_member_cache_scenario(tmp_path))
+
+
+async def _missing_member_count_scenario(tmp_path):
+    kick = _Member(10, {10})
+    channel = _Channel("general", [_Message(10)])
+    guild = _Guild([kick], [channel])
+    guild.member_count = None
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
+        assert not kick.kicks
+        assert store.get("purged_window") is None
+        assert channel.history_kwargs is None
+    finally:
+        store.close()
+
+
+def test_missing_member_count_aborts(tmp_path):
+    asyncio.run(_missing_member_count_scenario(tmp_path))
+
+
+async def _empty_chunk_scenario(tmp_path):
+    channel = _Channel("general", [_Message(10)])
+    guild = _Guild([], [channel])
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
+        assert store.get("purged_window") is None
+        assert channel.history_kwargs is None
+    finally:
+        store.close()
+
+
+def test_empty_chunk_aborts(tmp_path):
+    asyncio.run(_empty_chunk_scenario(tmp_path))
+
+
+async def _wide_window_scenario(tmp_path):
+    kick = _Member(10, {10})
+    log_channel = _LogChannel()
+    channel = _Channel("general", [_Message(10)])
+    guild = _Guild([kick], [channel], log_channel=log_channel)
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        await cb.purge_once(
+            guild, _cfg(tmp_path, window_months=3,
+                        log_channel_id=123), store, today=TODAY)
+        assert kick.kicks
+        start, end, _ = cb.window_range(date(2026, 11, 1), 3)
+        assert channel.history_kwargs["after"] == start
+        assert channel.history_kwargs["before"] == end
+        assert store.get("purged_window") == "2026-11"
+        assert log_channel.calls
+        assert "2026-09 ~ 2026-11" in log_channel.calls[0][0]
+    finally:
+        store.close()
+
+
+def test_three_month_window_through_purge(tmp_path):
+    interval = cb.ACTION_INTERVAL
+    cb.ACTION_INTERVAL = 0
+    try:
+        asyncio.run(_wide_window_scenario(tmp_path))
+    finally:
+        cb.ACTION_INTERVAL = interval
+
+
+async def _legacy_marker_scenario(tmp_path):
+    kick = _Member(10, {10})
+    channel = _Channel("general", [_Message(10)])
+    guild = _Guild([kick], [channel])
+    store = cb.StateStore(str(tmp_path / "state.db"))
+    try:
+        # 旧版单月标记不再参与判定：升级后 dry-run 和真实结算都直接
+        # 结算最近窗口，而不是空等到下个月。
+        store.set("purged_month", "2026-11")
+        store.set("previewed_month", "2026-11")
+        await cb.purge_once(
+            guild, _cfg(tmp_path, dry_run=True), store, today=TODAY)
+        assert not kick.kicks
+        assert store.get("previewed_window") == "2026-11"
+        assert store.get("purged_window") is None
+        await cb.purge_once(
+            guild, _cfg(tmp_path, dry_run=False), store, today=TODAY)
+        assert kick.kicks
+        assert store.get("purged_window") == "2026-11"
+    finally:
+        store.close()
+
+
+def test_legacy_single_month_markers_ignored(tmp_path):
+    interval = cb.ACTION_INTERVAL
+    cb.ACTION_INTERVAL = 0
+    try:
+        asyncio.run(_legacy_marker_scenario(tmp_path))
+    finally:
+        cb.ACTION_INTERVAL = interval
+
+
 async def _dry_run_scenario(tmp_path):
     guild, _, kick, _ = _guild()
     store = cb.StateStore(str(tmp_path / "state.db"))
@@ -560,13 +741,13 @@ async def _dry_run_scenario(tmp_path):
         await cb.purge_once(guild, _cfg(tmp_path, dry_run=True), store,
                             today=TODAY)
         assert not kick.kicks
-        assert store.get("previewed_month") == "2026-11"
-        assert store.get("purged_month") is None
+        assert store.get("previewed_window") == "2026-11"
+        assert store.get("purged_window") is None
         # 看完 dry-run 改 0：同一个目标月会真正执行
         await cb.purge_once(guild, _cfg(tmp_path, dry_run=False), store,
                             today=TODAY)
         assert kick.kicks
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -588,7 +769,7 @@ async def _abort_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -606,7 +787,7 @@ async def _mixed_failed_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -625,7 +806,7 @@ async def _broken_allow_scenario(tmp_path):
         await cb.purge_once(
             guild, _cfg(tmp_path, allow_partial=True), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -642,7 +823,7 @@ async def _empty_month_scenario(tmp_path):
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
         # 0 条人类消息按无操作结算：推进标记，避免永久卡死
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -663,10 +844,10 @@ async def _partial_coverage_scenario(tmp_path, *, allow):
             guild, _cfg(tmp_path, allow_partial=allow), store, today=TODAY)
         if allow:
             assert kick.kicks and not safe.kicks
-            assert store.get("purged_month") == "2026-11"
+            assert store.get("purged_window") == "2026-11"
         else:
             assert not kick.kicks and not safe.kicks
-            assert store.get("purged_month") is None
+            assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -687,7 +868,7 @@ async def _chunk_failure_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -704,7 +885,7 @@ async def _kick_failure_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not bad.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -722,7 +903,7 @@ async def _hierarchy_scenario(tmp_path):
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not strong.kicks
         # 层级是永久跳过，不能因此永远卡住结算
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -741,7 +922,7 @@ async def _not_due_scenario(tmp_path):
                             today=date(2026, 12, 3))
         assert not kick.kicks
         assert channel.history_kwargs is None
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -814,6 +995,66 @@ def test_interactions_from_reply_and_mention():
     asyncio.run(_interaction_scenario())
 
 
+async def _edge_filter_scenario():
+    channel = _Channel("general", [
+        _Message(1, mid=9001),
+        # 转发不是回复，不建边
+        _Message(2, type=cb.discord.MessageType.reply,
+                 reference=_Ref(
+                     author_id=1,
+                     ref_type=cb.discord.MessageReferenceType.forward)),
+        # 提及 bot 不建边
+        _Message(3, mentions=(_Author(99, bot=True),)),
+        _Message(99, bot=True, mid=9002),
+        # 延迟解析到 bot 发言：不建边
+        _Message(4, type=cb.discord.MessageType.reply,
+                 reference=_Ref(message_id=9002, resolved=False)),
+        # 同一对象重复提及只算一对
+        _Message(5, mentions=(_Author(1), _Author(1))),
+        _Message(7, type=cb.discord.MessageType.new_member, mid=9003),
+        # 回复人类发的系统消息（入群/Boost 通知）仍算互动
+        _Message(6, type=cb.discord.MessageType.reply,
+                 reference=_Ref(
+                     author_id=7,
+                     resolved_type=cb.discord.MessageType.new_member)),
+        # 延迟解析到人类发的系统消息也建边
+        _Message(8, type=cb.discord.MessageType.reply,
+                 reference=_Ref(message_id=9003, resolved=False)),
+    ])
+    guild = _Guild([], [channel])
+    start, end, _ = cb.window_range(date(2026, 11, 1), 2)
+    counts, interactions, stats = await cb.scan_window(guild, start, end)
+    assert counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 8: 1}
+    assert interactions == {
+        1: {5}, 5: {1}, 6: {7}, 7: {6, 8}, 8: {7}}
+    assert stats.messages == 7
+    assert stats.pairs == 3
+
+
+def test_interaction_edge_filters():
+    asyncio.run(_edge_filter_scenario())
+
+
+async def _counted_types_scenario():
+    channel = _Channel("general", [
+        *[_Message(1) for _ in range(29)],
+        _Message(1, type=cb.discord.MessageType.new_member),
+        *[_Message(2) for _ in range(29)],
+        _Message(2, type=cb.discord.MessageType.chat_input_command),
+        *[_Message(3) for _ in range(29)],
+        _Message(3, type=cb.discord.MessageType.context_menu_command),
+    ])
+    guild = _Guild([], [channel])
+    start, end, _ = cb.window_range(date(2026, 11, 1), 2)
+    counts, _, stats = await cb.scan_window(guild, start, end)
+    assert counts == {1: 29, 2: 30, 3: 30}
+    assert stats.messages == 89
+
+
+def test_counted_message_types():
+    asyncio.run(_counted_types_scenario())
+
+
 async def _private_blind_scenario():
     channel = _Channel("general", [_Message(1)], manage_threads=False)
     guild = _Guild([], [channel])
@@ -837,7 +1078,7 @@ async def _private_blind_purge_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -873,17 +1114,17 @@ async def _backlog_scenario(tmp_path):
     store = cb.StateStore(str(tmp_path / "state.db"))
     cfg = _cfg(tmp_path)
     try:
-        store.set("purged_month", "2026-09")
+        store.set("purged_window", "2026-09")
         # 十二月跑：先把漏掉的十月补上（只报告），再真实结算十一月
         await cb.purge_once(guild, cfg, store, today=TODAY)
         assert not member.kicks, "补算月份只报告，不踢人"
-        assert store.get("purged_month") == "2026-10"
+        assert store.get("purged_window") == "2026-10"
         await cb.purge_once(guild, cfg, store, today=TODAY)
         assert member.kicks, "最近完整月 11 月应真实清理"
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
         # 已经追上最近完整月，不再往前追溯
         await cb.purge_once(guild, cfg, store, today=TODAY)
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -905,7 +1146,7 @@ async def _chunk_timeout_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -923,7 +1164,7 @@ async def _forbidden_kick_scenario(tmp_path):
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not bad.kicks
         # 权限/层级拒绝是永久跳过，不应阻塞标记
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -947,7 +1188,7 @@ async def _audit_grant_scenario(tmp_path):
         assert guild.audit_kwargs["action"] is (
             cb.discord.AuditLogAction.member_role_update)
         assert guild.audit_kwargs["oldest_first"] is True
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -966,7 +1207,7 @@ async def _audit_exempt_loss_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not member.kicks
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -987,10 +1228,10 @@ async def _audit_blind_scenario(tmp_path, *, allow):
         await cb.purge_once(guild, cfg, store, today=TODAY)
         if allow:
             assert member.kicks
-            assert store.get("purged_month") == "2026-11"
+            assert store.get("purged_window") == "2026-11"
         else:
             assert not member.kicks
-            assert store.get("purged_month") is None
+            assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -1015,7 +1256,7 @@ async def _no_roles_scenario(tmp_path):
         await cb.purge_once(
             guild, _cfg(tmp_path, no_roles=True), store, today=TODAY)
         assert member.kicks
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -1056,7 +1297,7 @@ async def _report_category_scenario(tmp_path):
         # 日志频道是分类/论坛（不可 send）：只告警，不能阻塞结算
         await cb.purge_once(guild, cfg, store, today=TODAY)
         assert kick.kicks
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -1081,7 +1322,7 @@ async def _long_report_scenario(tmp_path):
         assert len(log.calls) >= 2
         assert all(cb._msg_len(content) <= 1900
                    for content, _ in log.calls)
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 
@@ -1103,7 +1344,7 @@ async def _active_threads_failure_scenario(tmp_path):
     try:
         await cb.purge_once(guild, _cfg(tmp_path), store, today=TODAY)
         assert not kick.kicks
-        assert store.get("purged_month") is None
+        assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -1124,10 +1365,10 @@ async def _missing_role_scenario(tmp_path, *, allow):
         await cb.purge_once(guild, cfg, store, today=TODAY)
         if allow:
             assert member.kicks
-            assert store.get("purged_month") == "2026-11"
+            assert store.get("purged_window") == "2026-11"
         else:
             assert not member.kicks
-            assert store.get("purged_month") is None
+            assert store.get("purged_window") is None
     finally:
         store.close()
 
@@ -1149,7 +1390,7 @@ async def _report_exception_scenario(tmp_path):
         await cb.purge_once(guild, cfg, store, today=TODAY)
         assert kick.kicks
         # 报告发送抛非 HTTP 异常也不能挡住结算标记
-        assert store.get("purged_month") == "2026-11"
+        assert store.get("purged_window") == "2026-11"
     finally:
         store.close()
 

@@ -54,8 +54,9 @@ Discord 开发者后台（**必须新建独立应用**，同一 token 不能同�
     运行机器的本地时区；
   - 有效消息 = 普通发言、回复、斜杠/上下文菜单命令调用；bot、系统消息
     不算；
-  - 互动 = 双向的回复 + @提及；同线程/同频道发言不算互动；引用解析不到
-    原作者时这次互动不计（保守偏差）；
+  - 互动 = 双向的回复 + @提及，只算当前仍在服务器里的非 bot 成员，或
+    窗口内发过有效消息、能证明当时在群里的人；转发不算回复；同线程/
+    同频道发言不算互动；引用解析不到原作者时这次互动不计（保守偏差）；
   - 清理条件：窗口总有效消息 < MIN_MESSAGES 且 互动人数 < MIN_INTERACTIONS；
   - bot、服主、管理员、豁免身份组永远不清理；
   - 真实清理只针对最近一个完整窗口；更早的漏结算窗口只出报告、不踢人
@@ -82,7 +83,7 @@ Discord 开发者后台（**必须新建独立应用**，同一 token 不能同�
     不阻塞本轮结算；只有瞬态 HTTP 错误才保留标记、下轮重试；
   - 历史是可变的：有管理权限的人删除消息会降低计数和互动数，判定不是
     审计记录；
-  - 退群重进会刷新 joined_at，理论上可借此重置一次保护期（低危，接受）；
+  - 退群重进会刷新 joined_at，可反复重置保护期（低危，接受）；
   - DRY_RUN 与真实结算各自记标记：先看一轮 dry-run，改成 0 后同一个目标
     窗口会真正执行。
 
@@ -223,7 +224,7 @@ class Config:
 
 
 class StateStore:
-    """只存结算标记的小状态库：previewed_month / purged_month。"""
+    """只存结算标记的小状态库：previewed_window / purged_window。"""
 
     def __init__(self, path: str) -> None:
         self._db = sqlite3.connect(path)
@@ -441,6 +442,10 @@ async def scan_window(
                 ref = getattr(message, "reference", None)
                 if ref is None:
                     continue
+                ref_type = getattr(ref, "type", None)
+                if (ref_type is not None
+                        and ref_type is not discord.MessageReferenceType.reply):
+                    continue
                 resolved = getattr(ref, "resolved", None)
                 ref_author = getattr(resolved, "author", None)
                 if ref_author is not None:
@@ -505,6 +510,7 @@ async def apply_purge(
     cfg: Config,
     counts: dict[int, int],
     interactions: dict[int, set[int]],
+    members: list[discord.Member],
     label: str,
     end: datetime,
     role_exempts: set[int],
@@ -519,13 +525,18 @@ async def apply_purge(
     failed = 0
     unreachable = 0
     me = guild.me
-    for member in sorted(guild.members, key=lambda m: m.id):
+    current_member_ids = {m.id for m in members if not m.bot}
+    # 窗口内发过有效消息的人，即使结算前退群/被踢，也证明当时在服务器里。
+    valid_partner_ids = current_member_ids | set(counts)
+    for member in sorted(members, key=lambda m: m.id):
         joined_days_before_end = None
         if member.joined_at is not None:
             joined_days_before_end = (
                 end_ts - member.joined_at.timestamp()) / 86400
         count = counts.get(member.id, 0)
-        interaction_count = len(interactions.get(member.id, ()))
+        partners = interactions.get(member.id)
+        interaction_count = (
+            len(partners & valid_partner_ids) if partners else 0)
         if member.id in role_exempts:
             log.info("跳过 %s(%s)：窗口结束后身份组有变动",
                      member, member.id)
@@ -705,7 +716,7 @@ async def purge_once(
         return
     latest = previous_month(today)
     latest_label = f"{latest.year}-{latest.month:02d}"
-    marker = "previewed_month" if cfg.dry_run else "purged_month"
+    marker = "previewed_window" if cfg.dry_run else "purged_window"
     last = store.get(marker)
     if last is None:
         target = latest
@@ -737,7 +748,7 @@ async def purge_once(
                  target_label, window_label, latest_label, behind)
 
     try:
-        await asyncio.wait_for(
+        members = await asyncio.wait_for(
             guild.chunk(), timeout=CHUNK_TIMEOUT)
     except discord.ClientException as exc:
         log.error("成员列表不可用（%s）：检查 SERVER MEMBERS INTENT", exc)
@@ -746,8 +757,11 @@ async def purge_once(
         log.error("成员列表拉取失败，本轮跳过：%s", exc)
         return
 
-    if not guild.members:
-        log.error("成员缓存为空，本轮跳过（检查 SERVER MEMBERS INTENT）")
+    expected = getattr(guild, "member_count", None)
+    if (not members or expected is None
+            or len(members) != expected):
+        log.error("成员列表不完整（%d/%s），本轮跳过（避免按残缺名单结算）",
+                  len(members or ()), expected)
         return
     if guild.me is None:
         log.error("机器人成员信息不可用，本轮跳过")
@@ -811,7 +825,7 @@ async def purge_once(
         return
 
     cleaned, failed, unreachable = await apply_purge(
-        guild, cfg, counts, interactions, window_label, end,
+        guild, cfg, counts, interactions, members, window_label, end,
         role_exempts, report_only)
     verb = "本应踢出" if report_only else (
         "将踢出" if cfg.dry_run else "已踢出")
